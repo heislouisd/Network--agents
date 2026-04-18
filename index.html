@@ -1,0 +1,1130 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Multi-Agent Network Search - Professional Dashboard</title>
+    
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+        
+        body { font-family: 'Inter', sans-serif; background: #0f172a; color: #e2e8f0; }
+        .glass-panel {
+            background: rgba(30, 41, 59, 0.7);
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(148, 163, 184, 0.1);
+        }
+        .agent-marker { transition: all 0.3s ease; }
+        .node-target { animation: pulse 2s infinite; }
+        @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
+        .status-active { fill: #10b981; }
+        .status-isolated { fill: #ef4444; }
+        .status-stuck { fill: #f59e0b; }
+        .status-complete { fill: #3b82f6; }
+        .range-circle { fill: none; stroke-opacity: 0.3; stroke-width: 2; stroke-dasharray: 5,5; }
+        .metric-card {
+            background: linear-gradient(135deg, rgba(59, 130, 246, 0.1) 0%, rgba(147, 51, 234, 0.1) 100%);
+        }
+        .control-slider {
+            -webkit-appearance: none; appearance: none; background: #334155; border-radius: 8px; height: 8px;
+        }
+        .control-slider::-webkit-slider-thumb {
+            -webkit-appearance: none; appearance: none; width: 20px; height: 20px; background: #3b82f6;
+            border-radius: 50%; cursor: pointer;
+        }
+        .log-entry { font-family: 'Courier New', monospace; font-size: 0.75rem; }
+        .scrollbar-hide::-webkit-scrollbar { display: none; }
+        .connection-line { stroke: #475569; stroke-width: 1; opacity: 0.4; }
+        .file-input { display: none; }
+        .file-label {
+            display: inline-flex; align-items: center; gap: 8px;
+            padding: 8px 16px; background: #3b82f6; border-radius: 8px;
+            cursor: pointer; font-size: 14px; font-weight: 500;
+            transition: all 0.2s;
+        }
+        .file-label:hover { background: #2563eb; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useCallback, useMemo } = React;
+        
+        // ==========================================
+        // SIMULATION ENGINE
+        // ==========================================
+        
+        class MessageType {
+            static FINDINGS = "findings";
+            static COORDINATION = "coordination";
+            static HEARTBEAT = "heartbeat";
+            static ALERT = "alert";
+            static COMMAND = "command";
+            static CONSENSUS = "consensus";
+            static VOTE = "vote";
+            static REASSIGNMENT = "reassignment";
+        }
+        
+        class AgentStatus {
+            static ACTIVE = "active";
+            static IDLE = "idle";
+            static STUCK = "stuck";
+            static COMPLETE = "complete";
+            static ISOLATED = "isolated";
+        }
+        
+        class Node {
+            constructor(id, x, y, data = {}, priority = 0) {
+                this.id = id; this.x = x; this.y = y; this.data = data;
+                this.priority = priority; this.visitedBy = new Set(); this.discoveredAt = null;
+            }
+            distanceTo(other) {
+                return Math.sqrt((this.x - other.x) ** 2 + (this.y - other.y) ** 2);
+            }
+        }
+        
+        class Message {
+            constructor(senderId, recipientId, type, payload, ttl = 10) {
+                this.id = Math.random().toString(36).substr(2, 9);
+                this.senderId = senderId; this.recipientId = recipientId;
+                this.type = type; this.timestamp = Date.now();
+                this.payload = payload; this.hopCount = 0; this.ttl = ttl;
+            }
+        }
+        
+        class SearchAgent {
+            constructor(id, env, startNode, type = "explorer", commRange = 30, failureRate = 0.001) {
+                this.id = id; this.env = env; this.type = type;
+                this.currentNode = startNode; this.commRange = commRange;
+                this.failureRate = failureRate; this.status = AgentStatus.ACTIVE;
+                this.visitedNodes = new Set([startNode]); this.visitedOrder = [startNode];
+                this.knownTargets = []; this.neighborPositions = {}; this.inbox = [];
+                this.lastHeartbeat = Date.now(); this.stuckCounter = 0; this.stepCount = 0;
+                this.failureType = null; this.targetSeparation = 15;
+                this.cohesionWeight = 0.5; this.separationWeight = 1.0; this.explorationWeight = 1.0;
+                this.globalVisited = new Set(); this.pendingConsensus = {};
+                env.registerAgent(this); env.nodes[startNode].visitedBy.add(id);
+            }
+            
+            checkFailure() {
+                if (this.status === AgentStatus.ISOLATED) return true;
+                if (Math.random() < this.failureRate) {
+                    const failures = ['battery', 'comms', 'hardware'];
+                    this.failureType = failures[Math.floor(Math.random() * failures.length)];
+                    this.status = AgentStatus.ISOLATED;
+                    this.sendMessage('broadcast', MessageType.ALERT, {
+                        alertType: 'agent_failure', failedAgent: this.id,
+                        failureType: this.failureType, location: this.currentNode
+                    });
+                    return true;
+                }
+                return false;
+            }
+            
+            receiveMessage(msg) {
+                if (this.status !== AgentStatus.ISOLATED) this.inbox.push(msg);
+            }
+            
+            processMessages() {
+                while (this.inbox.length > 0) this.handleMessage(this.inbox.shift());
+            }
+            
+            handleMessage(msg) {
+                switch(msg.type) {
+                    case MessageType.FINDINGS:
+                        const result = msg.payload.result;
+                        if (result && result.confidence > 0.7) {
+                            this.knownTargets.push({
+                                nodeId: result.nodeId, agentId: msg.senderId,
+                                data: result.data, confidence: result.confidence, timestamp: Date.now()
+                            });
+                            this.globalVisited.add(result.nodeId);
+                        }
+                        break;
+                    case MessageType.HEARTBEAT:
+                        const pos = msg.payload.position;
+                        this.neighborPositions[msg.senderId] = [pos.x, pos.y];
+                        break;
+                    case MessageType.COORDINATION:
+                        const claimedNode = msg.payload.targetNode;
+                        if (claimedNode) this.globalVisited.add(claimedNode);
+                        break;
+                    case MessageType.CONSENSUS:
+                        this.handleConsensus(msg.senderId, msg.payload.proposal);
+                        break;
+                    case MessageType.REASSIGNMENT:
+                        if (msg.payload.targetAgent === this.id) {
+                            const newNode = msg.payload.newNode;
+                            this.globalVisited.delete(newNode);
+                        }
+                        break;
+                    case MessageType.ALERT:
+                        if (msg.payload.alertType === 'agent_failure') {
+                            delete this.neighborPositions[msg.payload.failedAgent];
+                        }
+                        break;
+                }
+            }
+            
+            handleConsensus(senderId, proposal) {
+                if (proposal.type === 'conflict_resolution') {
+                    const nodeId = proposal.nodeId, claimedBy = proposal.claimedBy;
+                    if (claimedBy.length > 1) {
+                        const loads = {};
+                        claimedBy.forEach(agentId => {
+                            const agent = this.env.agents[agentId];
+                            loads[agentId] = agent ? agent.visitedNodes.size : Infinity;
+                        });
+                        const winner = Object.keys(loads).reduce((a, b) => loads[a] < loads[b] ? a : b);
+                        this.sendMessage(senderId, MessageType.VOTE, {
+                            proposalId: proposal.id, vote: winner, voter: this.id, nodeId: nodeId
+                        });
+                    }
+                }
+            }
+            
+            sendMessage(recipient, type, payload) {
+                if (this.status === AgentStatus.ISOLATED) return;
+                this.env.sendMessage(new Message(this.id, recipient, type, payload));
+            }
+            
+            searchCurrentNode() {
+                if (this.status === AgentStatus.ISOLATED) return null;
+                const node = this.env.nodes[this.currentNode];
+                if (!node) return null;
+                if (node.data.type === 'target') {
+                    const confidence = 0.8 + Math.random() * 0.2;
+                    this.knownTargets.push({
+                        nodeId: node.id, agentId: this.id, data: node.data,
+                        confidence: confidence, timestamp: Date.now()
+                    });
+                    this.sendMessage('broadcast', MessageType.FINDINGS, {
+                        result: { nodeId: node.id, data: node.data, confidence: confidence },
+                        position: { x: node.x, y: node.y }
+                    });
+                    return { nodeId: node.id, confidence };
+                }
+                return null;
+            }
+            
+            calculateNextMove() {
+                if (this.status === AgentStatus.ISOLATED) return null;
+                const current = this.env.nodes[this.currentNode];
+                const neighbors = this.env.connections[this.currentNode] || [];
+                if (neighbors.length === 0) return null;
+                
+                const scores = {};
+                neighbors.forEach(neighborId => {
+                    if (this.visitedNodes.has(neighborId) && this.globalVisited.has(neighborId)) return;
+                    const neighbor = this.env.nodes[neighborId];
+                    let score = 0;
+                    if (!this.visitedNodes.has(neighborId)) score += this.explorationWeight * 10;
+                    if (neighbor.priority > 0) score += neighbor.priority * 5;
+                    if (Object.keys(this.neighborPositions).length > 0) {
+                        const positions = Object.values(this.neighborPositions);
+                        const avgX = positions.reduce((a, b) => a + b[0], 0) / positions.length;
+                        const avgY = positions.reduce((a, b) => a + b[1], 0) / positions.length;
+                        const distToCenter = Math.sqrt((neighbor.x - avgX) ** 2 + (neighbor.y - avgY) ** 2);
+                        score += this.cohesionWeight * (1 / (1 + distToCenter));
+                    }
+                    let minDist = Infinity;
+                    Object.values(this.neighborPositions).forEach(pos => {
+                        const dist = Math.sqrt((neighbor.x - pos[0]) ** 2 + (neighbor.y - pos[1]) ** 2);
+                        minDist = Math.min(minDist, dist);
+                    });
+                    if (minDist < this.targetSeparation) score -= this.separationWeight * (this.targetSeparation - minDist);
+                    scores[neighborId] = score;
+                });
+                
+                const validMoves = Object.keys(scores);
+                if (validMoves.length === 0) {
+                    for (const oldNode of this.visitedOrder) if (neighbors.includes(oldNode)) return oldNode;
+                    return neighbors[Math.floor(Math.random() * neighbors.length)];
+                }
+                return validMoves.reduce((a, b) => scores[a] > scores[b] ? a : b);
+            }
+            
+            moveTo(nodeId) {
+                if (this.status === AgentStatus.ISOLATED) return false;
+                const neighbors = this.env.connections[this.currentNode] || [];
+                if (neighbors.includes(nodeId)) {
+                    this.currentNode = nodeId; this.visitedNodes.add(nodeId);
+                    if (!this.visitedOrder.includes(nodeId)) this.visitedOrder.push(nodeId);
+                    this.env.nodes[nodeId].visitedBy.add(this.id); this.stuckCounter = 0;
+                    const node = this.env.nodes[nodeId];
+                    this.sendMessage('broadcast', MessageType.COORDINATION, {
+                        action: 'move', agentId: this.id, targetNode: nodeId,
+                        position: { x: node.x, y: node.y }
+                    });
+                    return true;
+                }
+                return false;
+            }
+            
+            step() {
+                this.stepCount++;
+                if (this.checkFailure()) return {
+                    agentId: this.id, status: this.status, currentNode: this.currentNode,
+                    visited: this.visitedNodes.size, targetsFound: this.knownTargets.length,
+                    failureType: this.failureType
+                };
+                this.processMessages();
+                if (Date.now() - this.lastHeartbeat > 2000) {
+                    const node = this.env.nodes[this.currentNode];
+                    this.sendMessage('broadcast', MessageType.HEARTBEAT, {
+                        agentId: this.id, status: this.status,
+                        position: { x: node.x, y: node.y }, visitedCount: this.visitedNodes.size
+                    });
+                    this.lastHeartbeat = Date.now();
+                }
+                this.searchCurrentNode();
+                const nextNode = this.calculateNextMove();
+                if (nextNode) this.moveTo(nextNode);
+                else {
+                    this.stuckCounter++;
+                    if (this.stuckCounter > 5) this.status = AgentStatus.STUCK;
+                }
+                const coverage = this.visitedNodes.size / Object.keys(this.env.nodes).length;
+                if (coverage > 0.95) this.status = AgentStatus.COMPLETE;
+                return {
+                    agentId: this.id, status: this.status, currentNode: this.currentNode,
+                    visited: this.visitedNodes.size, targetsFound: this.knownTargets.length,
+                    action: nextNode ? 'move' : 'stuck'
+                };
+            }
+            
+            getState() {
+                return {
+                    id: this.id, type: this.type, currentNode: this.currentNode,
+                    status: this.status, visitedNodes: Array.from(this.visitedNodes),
+                    visitedOrder: this.visitedOrder, knownTargets: this.knownTargets,
+                    failureType: this.failureType, stepCount: this.stepCount,
+                    stuckCounter: this.stuckCounter, commRange: this.commRange,
+                    failureRate: this.failureRate
+                };
+            }
+            
+            static fromState(state, env) {
+                const agent = new SearchAgent(
+                    state.id, env, state.currentNode, state.type,
+                    state.commRange, state.failureRate
+                );
+                agent.status = state.status;
+                agent.visitedNodes = new Set(state.visitedNodes);
+                agent.visitedOrder = state.visitedOrder;
+                agent.knownTargets = state.knownTargets;
+                agent.failureType = state.failureType;
+                agent.stepCount = state.stepCount;
+                agent.stuckCounter = state.stuckCounter;
+                return agent;
+            }
+        }
+        
+        class CoordinatorAgent extends SearchAgent {
+            constructor(id, env, startNode) {
+                super(id, env, startNode, "coordinator", 35, 0);
+                this.agentAssignments = {}; this.globalCoverage = new Set();
+                this.activeConsensus = {}; this.failedAgents = new Set();
+            }
+            
+            assignSectors(agentIds) {
+                const nodes = Object.keys(this.env.nodes).sort((a, b) => {
+                    return this.env.nodes[b].priority - this.env.nodes[a].priority;
+                });
+                const sectorSize = Math.floor(nodes.length / agentIds.length);
+                agentIds.forEach((agentId, i) => {
+                    const start = i * sectorSize;
+                    const end = i < agentIds.length - 1 ? start + sectorSize : nodes.length;
+                    const sectorNodes = nodes.slice(start, end);
+                    if (sectorNodes.length > 0) {
+                        this.agentAssignments[agentId] = sectorNodes[0];
+                        const priorityNodes = sectorNodes.filter(n => this.env.nodes[n].priority > 0).slice(0, 5);
+                        this.sendMessage(agentId, MessageType.COMMAND, {
+                            command: 'assign_sector', priorityNodes: priorityNodes, sectorId: i
+                        });
+                    }
+                });
+            }
+            
+            resolveConflicts() {
+                const claims = {};
+                Object.values(this.env.agents).forEach(agent => {
+                    if (agent.id !== this.id && agent.status !== AgentStatus.ISOLATED) {
+                        if (!claims[agent.currentNode]) claims[agent.currentNode] = [];
+                        claims[agent.currentNode].push(agent.id);
+                    }
+                });
+                Object.entries(claims).forEach(([nodeId, claimants]) => {
+                    if (claimants.length > 1) {
+                        const existing = Object.values(this.activeConsensus).find(
+                            p => p.nodeId === nodeId && p.status === 'pending'
+                        );
+                        if (!existing) {
+                            const proposalId = Math.random().toString(36).substr(2, 9);
+                            this.activeConsensus[proposalId] = {
+                                proposalId, nodeId, claimedBy: claimants,
+                                votes: {}, status: 'pending', winner: null, timestamp: Date.now()
+                            };
+                            this.sendMessage('broadcast', MessageType.CONSENSUS, {
+                                proposal: { id: proposalId, type: 'conflict_resolution', nodeId: nodeId, claimedBy: claimants }
+                            });
+                        }
+                    }
+                });
+            }
+            
+            countVotesAndResolve() {
+                const now = Date.now();
+                Object.values(this.activeConsensus).forEach(proposal => {
+                    if (proposal.status !== 'pending' || now - proposal.timestamp < 5000) return;
+                    const votes = proposal.votes;
+                    if (Object.keys(votes).length === 0) { proposal.status = 'failed'; return; }
+                    const voteCounts = {};
+                    Object.values(votes).forEach(vote => { voteCounts[vote] = (voteCounts[vote] || 0) + 1; });
+                    const winner = Object.keys(voteCounts).reduce((a, b) => voteCounts[a] > voteCounts[b] ? a : b);
+                    proposal.winner = winner; proposal.status = 'resolved';
+                    this.reassignNode(proposal.nodeId, winner, proposal.claimedBy);
+                });
+            }
+            
+            reassignNode(nodeId, winner, losers) {
+                this.sendMessage(winner, MessageType.REASSIGNMENT, {
+                    targetAgent: winner, newNode: nodeId,
+                    priority: this.env.nodes[nodeId].priority, reason: 'consensus_winner'
+                });
+                losers.forEach(loser => {
+                    if (loser === winner) return;
+                    const candidates = Object.values(this.env.nodes)
+                        .filter(n => !this.env.agents[loser].visitedNodes.has(n.id))
+                        .sort((a, b) => b.priority - a.priority);
+                    if (candidates.length > 0) {
+                        this.sendMessage(loser, MessageType.REASSIGNMENT, {
+                            targetAgent: loser, newNode: candidates[0].id,
+                            priority: candidates[0].priority, reason: 'consensus_redirect'
+                        });
+                    }
+                });
+            }
+            
+            handleAgentFailure(failedAgentId) {
+                if (this.failedAgents.has(failedAgentId)) return;
+                this.failedAgents.add(failedAgentId);
+                const failed = this.env.agents[failedAgentId];
+                if (!failed) return;
+                const unvisited = [...failed.visitedNodes].filter(n => !this.globalCoverage.has(n));
+                const activeAgents = Object.values(this.env.agents).filter(
+                    a => a.id !== this.id && a.id !== failedAgentId && a.status === AgentStatus.ACTIVE
+                );
+                if (activeAgents.length > 0 && unvisited.length > 0) {
+                    const chunkSize = Math.floor(unvisited.length / activeAgents.length);
+                    activeAgents.forEach((agent, i) => {
+                        const start = i * chunkSize;
+                        const end = i < activeAgents.length - 1 ? start + chunkSize : unvisited.length;
+                        unvisited.slice(start, end).forEach(nodeId => {
+                            this.sendMessage(agent.id, MessageType.REASSIGNMENT, {
+                                targetAgent: agent.id, newNode: nodeId,
+                                priority: this.env.nodes[nodeId].priority, reason: 'failure_recovery'
+                            });
+                        });
+                    });
+                }
+            }
+            
+            step() {
+                const result = super.step();
+                this.resolveConflicts(); this.countVotesAndResolve();
+                Object.values(this.env.agents).forEach(agent => {
+                    if (agent.id !== this.id) {
+                        this.globalCoverage = new Set([...this.globalCoverage, ...agent.visitedNodes]);
+                        if (agent.status === AgentStatus.ISOLATED && !this.failedAgents.has(agent.id))
+                            this.handleAgentFailure(agent.id);
+                    }
+                });
+                const activeCount = Object.values(this.env.agents).filter(a => a.status === AgentStatus.ACTIVE).length;
+                const coverage = this.globalCoverage.size / Object.keys(this.env.nodes).length;
+                if (coverage > 0.95 || (activeCount === 0 && Object.keys(this.env.agents).length > 1)) {
+                    this.status = AgentStatus.COMPLETE;
+                    this.sendMessage('broadcast', MessageType.COMMAND, { command: 'terminate', reason: 'coverage_complete' });
+                }
+                return {
+                    ...result, globalCoverage: this.globalCoverage.size,
+                    activeAgents: activeCount,
+                    pendingConsensus: Object.values(this.activeConsensus).filter(p => p.status === 'pending').length
+                };
+            }
+            
+            getState() {
+                const baseState = super.getState();
+                return {
+                    ...baseState, agentType: 'coordinator',
+                    agentAssignments: this.agentAssignments,
+                    globalCoverage: Array.from(this.globalCoverage),
+                    failedAgents: Array.from(this.failedAgents)
+                };
+            }
+            
+            static fromState(state, env) {
+                const agent = new CoordinatorAgent(state.id, env, state.currentNode);
+                agent.status = state.status;
+                agent.visitedNodes = new Set(state.visitedNodes);
+                agent.visitedOrder = state.visitedOrder;
+                agent.knownTargets = state.knownTargets;
+                agent.failureType = state.failureType;
+                agent.agentAssignments = state.agentAssignments || {};
+                agent.globalCoverage = new Set(state.globalCoverage || []);
+                agent.failedAgents = new Set(state.failedAgents || []);
+                return agent;
+            }
+        }
+        
+        class Environment {
+            constructor(width = 100, height = 100) {
+                this.width = width; this.height = height;
+                this.nodes = {}; this.agents = {}; this.connections = {};
+            }
+            
+            generateNetwork(numNodes, numTargets, connectionProb = 0.15) {
+                this.nodes = {}; this.connections = {};
+                for (let i = 0; i < numNodes; i++) {
+                    const id = `node_${i}`;
+                    this.nodes[id] = new Node(id, Math.random() * this.width, Math.random() * this.height, { type: 'normal' }, 0);
+                }
+                const targetIndices = new Set();
+                while (targetIndices.size < numTargets) targetIndices.add(Math.floor(Math.random() * numNodes));
+                targetIndices.forEach(i => {
+                    const id = `node_${i}`;
+                    this.nodes[id].data = { type: 'target', value: Math.floor(Math.random() * 100) + 1, category: ['A', 'B', 'C'][Math.floor(Math.random() * 3)] };
+                    this.nodes[id].priority = Math.floor(Math.random() * 5) + 1;
+                });
+                const nodeList = Object.values(this.nodes);
+                for (let i = 0; i < nodeList.length; i++) {
+                    for (let j = i + 1; j < nodeList.length; j++) {
+                        const dist = nodeList[i].distanceTo(nodeList[j]);
+                        const prob = connectionProb * (1 - dist / Math.max(this.width, this.height));
+                        if (Math.random() < prob || dist < 15) this.connectNodes(nodeList[i].id, nodeList[j].id);
+                    }
+                }
+                this.ensureConnectivity();
+            }
+            
+            loadTargetsFromCSV(csvText) {
+                const lines = csvText.trim().split('\\n');
+                const headers = lines[0].split(',').map(h => h.trim());
+                const nodeIdIdx = headers.indexOf('node_id');
+                const xIdx = headers.indexOf('x');
+                const yIdx = headers.indexOf('y');
+                const priorityIdx = headers.indexOf('priority');
+                const typeIdx = headers.indexOf('type');
+                
+                if (nodeIdIdx === -1 || xIdx === -1 || yIdx === -1) {
+                    console.error('CSV must have node_id, x, y columns');
+                    return false;
+                }
+                
+                let loaded = 0;
+                for (let i = 1; i < lines.length; i++) {
+                    const cols = lines[i].split(',');
+                    if (cols.length < 3) continue;
+                    const nodeId = cols[nodeIdIdx].trim();
+                    const x = parseFloat(cols[xIdx]);
+                    const y = parseFloat(cols[yIdx]);
+                    const priority = priorityIdx >= 0 ? parseInt(cols[priorityIdx]) || 1 : 1;
+                    const type = typeIdx >= 0 ? cols[typeIdx].trim() : 'target';
+                    
+                    if (this.nodes[nodeId]) {
+                        this.nodes[nodeId].x = x; this.nodes[nodeId].y = y;
+                        this.nodes[nodeId].priority = priority;
+                        this.nodes[nodeId].data = { type: type, value: priority * 20, category: 'imported' };
+                    } else {
+                        this.nodes[nodeId] = new Node(nodeId, x, y, { type: type, value: priority * 20, category: 'imported' }, priority);
+                    }
+                    loaded++;
+                }
+                console.log(`Loaded ${loaded} targets from CSV`);
+                return true;
+            }
+            
+            connectNodes(id1, id2) {
+                if (!this.connections[id1]) this.connections[id1] = [];
+                if (!this.connections[id2]) this.connections[id2] = [];
+                if (!this.connections[id1].includes(id2)) this.connections[id1].push(id2);
+                if (!this.connections[id2].includes(id1)) this.connections[id2].push(id1);
+            }
+            
+            ensureConnectivity() {
+                const visited = new Set();
+                const start = Object.keys(this.nodes)[0];
+                const queue = [start]; visited.add(start);
+                while (queue.length > 0) {
+                    const current = queue.shift();
+                    (this.connections[current] || []).forEach(neighbor => {
+                        if (!visited.has(neighbor)) { visited.add(neighbor); queue.push(neighbor); }
+                    });
+                }
+                Object.keys(this.nodes).forEach(nodeId => {
+                    if (!visited.has(nodeId)) {
+                        let nearest = null, minDist = Infinity;
+                        visited.forEach(visitedId => {
+                            const dist = this.nodes[nodeId].distanceTo(this.nodes[visitedId]);
+                            if (dist < minDist) { minDist = dist; nearest = visitedId; }
+                        });
+                        if (nearest) { this.connectNodes(nodeId, nearest); visited.add(nodeId); }
+                    }
+                });
+            }
+            
+            registerAgent(agent) { this.agents[agent.id] = agent; }
+            
+            sendMessage(msg) {
+                if (msg.recipientId === 'broadcast') {
+                    const sender = this.agents[msg.senderId];
+                    if (sender && sender.currentNode) {
+                        const neighbors = this.getNeighborsInRange(sender.currentNode, sender.commRange);
+                        neighbors.forEach(agentId => {
+                            if (agentId !== msg.senderId && this.agents[agentId]) {
+                                const copy = { ...msg }; copy.hopCount++; copy.ttl--;
+                                if (copy.ttl > 0) this.agents[agentId].receiveMessage(copy);
+                            }
+                        });
+                    }
+                } else if (this.agents[msg.recipientId]) this.agents[msg.recipientId].receiveMessage(msg);
+            }
+            
+            getNeighborsInRange(nodeId, range) {
+                const node = this.nodes[nodeId];
+                if (!node) return [];
+                return Object.values(this.agents)
+                    .filter(agent => agent.currentNode && agent.currentNode !== nodeId)
+                    .filter(agent => node.distanceTo(this.nodes[agent.currentNode]) <= range)
+                    .map(agent => agent.id);
+            }
+            
+            getState() {
+                return {
+                    width: this.width, height: this.height,
+                    nodes: Object.fromEntries(Object.entries(this.nodes).map(([k, v]) => [k, {
+                        id: v.id, x: v.x, y: v.y, data: v.data, priority: v.priority,
+                        visitedBy: Array.from(v.visitedBy), discoveredAt: v.discoveredAt
+                    }])),
+                    connections: this.connections
+                };
+            }
+            
+            static fromState(state) {
+                const env = new Environment(state.width, state.height);
+                env.nodes = Object.fromEntries(Object.entries(state.nodes).map(([k, v]) => {
+                    const node = new Node(v.id, v.x, v.y, v.data, v.priority);
+                    node.visitedBy = new Set(v.visitedBy);
+                    node.discoveredAt = v.discoveredAt;
+                    return [k, node];
+                }));
+                env.connections = state.connections;
+                return env;
+            }
+        }
+        
+        // ==========================================
+        // FILE UTILITIES
+        // ==========================================
+        
+        const downloadFile = (content, filename, mimeType) => {
+            const blob = new Blob([content], { type: mimeType });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url; a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        };
+        
+        const readFile = (file) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = (e) => resolve(e.target.result);
+                reader.onerror = reject;
+                reader.readAsText(file);
+            });
+        };
+        
+        // ==========================================
+        // REACT COMPONENTS
+        // ==========================================
+        
+        const NetworkVisualization = ({ env, agents, step }) => {
+            const svgRef = useRef(null);
+            useEffect(() => {
+                if (!env || !svgRef.current) return;
+                const svg = d3.select(svgRef.current);
+                svg.selectAll("*").remove();
+                const width = 600, height = 500, margin = 20;
+                const xScale = d3.scaleLinear().domain([0, env.width]).range([margin, width - margin]);
+                const yScale = d3.scaleLinear().domain([0, env.height]).range([height - margin, margin]);
+                
+                Object.entries(env.connections).forEach(([sourceId, targets]) => {
+                    targets.forEach(targetId => {
+                        if (sourceId < targetId) {
+                            const source = env.nodes[sourceId], target = env.nodes[targetId];
+                            svg.append('line')
+                                .attr('x1', xScale(source.x)).attr('y1', yScale(source.y))
+                                .attr('x2', xScale(target.x)).attr('y2', yScale(target.y))
+                                .attr('class', 'connection-line');
+                        }
+                    });
+                });
+                
+                Object.values(env.nodes).forEach(node => {
+                    const isTarget = node.data.type === 'target';
+                    const isVisited = node.visitedBy.size > 0;
+                    let color = '#94a3b8', radius = 6;
+                    if (isTarget) { color = d3.interpolateReds(0.3 + (node.priority / 5) * 0.7); radius = 8 + node.priority * 2; }
+                    if (isVisited) color = '#10b981';
+                    svg.append('circle')
+                        .attr('cx', xScale(node.x)).attr('cy', yScale(node.y))
+                        .attr('r', radius).attr('fill', color).attr('stroke', '#1e293b')
+                        .attr('stroke-width', 2).attr('class', isTarget ? 'node-target' : '');
+                    if (node.priority > 0) {
+                        svg.append('text').attr('x', xScale(node.x)).attr('y', yScale(node.y))
+                            .attr('text-anchor', 'middle').attr('dy', '0.35em')
+                            .attr('fill', 'white').attr('font-size', '10px').attr('font-weight', 'bold')
+                            .text(node.priority);
+                    }
+                });
+                
+                const agentColors = ['#3b82f6', '#8b5cf6', '#f59e0b', '#ec4899', '#10b981'];
+                agents.forEach((agent, i) => {
+                    if (!agent.currentNode) return;
+                    const node = env.nodes[agent.currentNode], color = agentColors[i % agentColors.length];
+                    if (agent.status !== AgentStatus.ISOLATED) {
+                        svg.append('circle')
+                            .attr('cx', xScale(node.x)).attr('cy', yScale(node.y))
+                            .attr('r', xScale(agent.commRange) - xScale(0))
+                            .attr('class', 'range-circle').attr('stroke', color);
+                    }
+                    let statusColor = '#10b981';
+                    if (agent.status === AgentStatus.ISOLATED) statusColor = '#ef4444';
+                    else if (agent.status === AgentStatus.STUCK) statusColor = '#f59e0b';
+                    else if (agent.status === AgentStatus.COMPLETE) statusColor = '#3b82f6';
+                    svg.append('rect')
+                        .attr('x', xScale(node.x) - 10).attr('y', yScale(node.y) - 10)
+                        .attr('width', 20).attr('height', 20).attr('fill', color)
+                        .attr('stroke', statusColor).attr('stroke-width', 3).attr('rx', 4).attr('class', 'agent-marker');
+                    svg.append('text')
+                        .attr('x', xScale(node.x)).attr('y', yScale(node.y) - 18)
+                        .attr('text-anchor', 'middle').attr('fill', color)
+                        .attr('font-size', '11px').attr('font-weight', '600')
+                        .text(agent.id.replace('explorer_', 'E').replace('coordinator_', 'C'));
+                });
+            }, [env, agents, step]);
+            return (
+                <div className="glass-panel rounded-xl p-4">
+                    <h3 className="text-lg font-semibold mb-3 text-blue-400">Network Topology</h3>
+                    <svg ref={svgRef} width="600" height="500" className="bg-slate-800/50 rounded-lg" />
+                    <div className="flex gap-4 mt-3 text-xs">
+                        <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-blue-500"></div><span>Agent</span></div>
+                        <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-red-500 animate-pulse"></div><span>Target</span></div>
+                        <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-green-500"></div><span>Visited</span></div>
+                        <div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full bg-slate-400"></div><span>Unvisited</span></div>
+                    </div>
+                </div>
+            );
+        };
+        
+        const MetricsPanel = ({ metrics, history }) => {
+            const chartRef = useRef(null);
+            useEffect(() => {
+                if (!chartRef.current || history.length < 2) return;
+                const svg = d3.select(chartRef.current);
+                svg.selectAll("*").remove();
+                const width = 300, height = 150, margin = { top: 10, right: 20, bottom: 30, left: 40 };
+                const xScale = d3.scaleLinear().domain([0, history.length - 1]).range([margin.left, width - margin.right]);
+                const yScale = d3.scaleLinear().domain([0, 1]).range([height - margin.bottom, margin.top]);
+                const line = d3.line().x((d, i) => xScale(i)).y(d => yScale(d.coverage)).curve(d3.curveMonotoneX);
+                svg.append('path').datum(history).attr('fill', 'none').attr('stroke', '#3b82f6').attr('stroke-width', 2).attr('d', line);
+                svg.append('g').attr('transform', `translate(0,${height - margin.bottom})`).call(d3.axisBottom(xScale).ticks(5)).attr('color', '#64748b');
+                svg.append('g').attr('transform', `translate(${margin.left},0)`).call(d3.axisLeft(yScale).ticks(5).tickFormat(d3.format('.0%'))).attr('color', '#64748b');
+            }, [history]);
+            return (
+                <div className="glass-panel rounded-xl p-4 space-y-4">
+                    <h3 className="text-lg font-semibold text-purple-400">Live Metrics</h3>
+                    <div className="grid grid-cols-2 gap-3">
+                        <div className="metric-card rounded-lg p-3">
+                            <div className="text-xs text-slate-400">Coverage</div>
+                            <div className="text-2xl font-bold text-blue-400">{(metrics.coverage * 100).toFixed(1)}%</div>
+                        </div>
+                        <div className="metric-card rounded-lg p-3">
+                            <div className="text-xs text-slate-400">Targets Found</div>
+                            <div className="text-2xl font-bold text-amber-400">{metrics.targetsFound}</div>
+                        </div>
+                        <div className="metric-card rounded-lg p-3">
+                            <div className="text-xs text-slate-400">Active Agents</div>
+                            <div className="text-2xl font-bold text-green-400">{metrics.activeAgents}</div>
+                        </div>
+                        <div className="metric-card rounded-lg p-3">
+                            <div className="text-xs text-slate-400">Step</div>
+                            <div className="text-2xl font-bold text-slate-200">{metrics.step}</div>
+                        </div>
+                    </div>
+                    <div>
+                        <div className="text-xs text-slate-400 mb-2">Coverage History</div>
+                        <svg ref={chartRef} width="300" height="150" className="bg-slate-800/30 rounded" />
+                    </div>
+                </div>
+            );
+        };
+        
+        const AgentList = ({ agents }) => (
+            <div className="glass-panel rounded-xl p-4">
+                <h3 className="text-lg font-semibold mb-3 text-emerald-400">Agent Status</h3>
+                <div className="space-y-2 max-h-64 overflow-y-auto scrollbar-hide">
+                    {agents.map(agent => (
+                        <div key={agent.id} className="bg-slate-800/50 rounded-lg p-3 flex justify-between items-center">
+                            <div>
+                                <div className="font-medium text-sm">{agent.id}</div>
+                                <div className="text-xs text-slate-400">
+                                    Visited: {agent.visitedNodes?.size || 0} | Targets: {agent.knownTargets?.length || 0}
+                                </div>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <span className={`text-xs px-2 py-1 rounded-full ${
+                                    agent.status === 'active' ? 'bg-green-500/20 text-green-400' :
+                                    agent.status === 'isolated' ? 'bg-red-500/20 text-red-400' :
+                                    agent.status === 'stuck' ? 'bg-amber-500/20 text-amber-400' :
+                                    'bg-blue-500/20 text-blue-400'
+                                }`}>{agent.status}</span>
+                                {agent.failureType && <span className="text-xs text-red-400" title={agent.failureType}>⚠</span>}
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            </div>
+        );
+        
+        const LogPanel = ({ logs }) => {
+            const scrollRef = useRef(null);
+            useEffect(() => { if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }, [logs]);
+            return (
+                <div className="glass-panel rounded-xl p-4">
+                    <h3 className="text-lg font-semibold mb-3 text-amber-400">Event Log</h3>
+                    <div ref={scrollRef} className="h-48 overflow-y-auto scrollbar-hide space-y-1">
+                        {logs.slice(-50).map((log, i) => (
+                            <div key={i} className="log-entry text-slate-300 border-l-2 border-slate-600 pl-2">
+                                <span className="text-slate-500">[{log.time}]</span>{' '}
+                                <span className={`${log.type === 'target' ? 'text-amber-400' : log.type === 'failure' ? 'text-red-400' : log.type === 'consensus' ? 'text-purple-400' : log.type === 'move' ? 'text-blue-400' : ''}`}>
+                                    {log.message}
+                                </span>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            );
+        };
+        
+        const ControlPanel = ({ 
+            isRunning, onPlayPause, onReset, onStep, failureRate, onFailureRateChange,
+            speed, onSpeedChange, numAgents, onNumAgentsChange, numNodes, onNumNodesChange,
+            onLoadTargets, onExportResults, onExportTopology, onSaveState, onLoadState,
+            canExport
+        }) => (
+            <div className="glass-panel rounded-xl p-4 space-y-4">
+                <h3 className="text-lg font-semibold text-cyan-400">Controls</h3>
+                
+                <div className="flex gap-2">
+                    <button onClick={onPlayPause} className={`flex-1 py-2 px-4 rounded-lg font-medium transition-all ${isRunning ? 'bg-amber-500/20 text-amber-400 hover:bg-amber-500/30' : 'bg-green-500/20 text-green-400 hover:bg-green-500/30'}`}>
+                        {isRunning ? '⏸ Pause' : '▶ Play'}
+                    </button>
+                    <button onClick={onStep} disabled={isRunning} className="px-4 py-2 bg-slate-700 rounded-lg text-slate-300 hover:bg-slate-600 disabled:opacity-50">Step</button>
+                    <button onClick={onReset} className="px-4 py-2 bg-red-500/20 text-red-400 rounded-lg hover:bg-red-500/30">Reset</button>
+                </div>
+                
+                <div className="space-y-3">
+                    <div>
+                        <div className="flex justify-between text-xs mb-1">
+                            <span className="text-slate-400">Simulation Speed</span>
+                            <span className="text-slate-300">{speed}x</span>
+                        </div>
+                        <input type="range" min="0.5" max="10" step="0.5" value={speed} onChange={(e) => onSpeedChange(parseFloat(e.target.value))} className="control-slider w-full" />
+                    </div>
+                    <div>
+                        <div className="flex justify-between text-xs mb-1">
+                            <span className="text-slate-400">Failure Rate</span>
+                            <span className="text-slate-300">{(failureRate * 100).toFixed(1)}%</span>
+                        </div>
+                        <input type="range" min="0" max="0.05" step="0.001" value={failureRate} onChange={(e) => onFailureRateChange(parseFloat(e.target.value))} className="control-slider w-full" />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                        <div>
+                            <label className="text-xs text-slate-400 block mb-1">Agents</label>
+                            <input type="number" min="1" max="10" value={numAgents} onChange={(e) => onNumAgentsChange(parseInt(e.target.value))} className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm" />
+                        </div>
+                        <div>
+                            <label className="text-xs text-slate-400 block mb-1">Nodes</label>
+                            <input type="number" min="10" max="200" value={numNodes} onChange={(e) => onNumNodesChange(parseInt(e.target.value))} className="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-sm" />
+                        </div>
+                    </div>
+                </div>
+                
+                <div className="border-t border-slate-700 pt-4 space-y-2">
+                    <h4 className="text-sm font-medium text-slate-300">Data Import/Export</h4>
+                    <div className="flex flex-wrap gap-2">
+                        <label className="file-label">
+                            📁 Load Targets
+                            <input type="file" accept=".csv" onChange={onLoadTargets} className="file-input" />
+                        </label>
+                        <button onClick={onExportResults} disabled={!canExport} className="px-3 py-2 bg-purple-500/20 text-purple-400 rounded-lg hover:bg-purple-500/30 disabled:opacity-50 text-sm">📊 Export Results</button>
+                        <button onClick={onExportTopology} disabled={!canExport} className="px-3 py-2 bg-blue-500/20 text-blue-400 rounded-lg hover:bg-blue-500/30 disabled:opacity-50 text-sm">🌐 Export Topology</button>
+                    </div>
+                    <div className="flex gap-2">
+                        <button onClick={onSaveState} disabled={!canExport} className="flex-1 px-3 py-2 bg-emerald-500/20 text-emerald-400 rounded-lg hover:bg-emerald-500/30 disabled:opacity-50 text-sm">💾 Save State</button>
+                        <label className="flex-1 px-3 py-2 bg-slate-700 text-slate-300 rounded-lg hover:bg-slate-600 text-center cursor-pointer text-sm">
+                            📂 Load State
+                            <input type="file" accept=".json" onChange={onLoadState} className="file-input" />
+                        </label>
+                    </div>
+                </div>
+            </div>
+        );
+        
+        const App = () => {
+            const [env, setEnv] = useState(null);
+            const [agents, setAgents] = useState([]);
+            const [isRunning, setIsRunning] = useState(false);
+            const [step, setStep] = useState(0);
+            const [logs, setLogs] = useState([]);
+            const [history, setHistory] = useState([]);
+            const [metrics, setMetrics] = useState({ coverage: 0, targetsFound: 0, activeAgents: 0, step: 0 });
+            const [failureRate, setFailureRate] = useState(0.001);
+            const [speed, setSpeed] = useState(2);
+            const [numAgents, setNumAgents] = useState(3);
+            const [numNodes, setNumNodes] = useState(50);
+            const [loadedTargets, setLoadedTargets] = useState(false);
+            
+            const intervalRef = useRef(null);
+            
+            const initSimulation = useCallback((savedState = null) => {
+                let newEnv, newAgents;
+                
+                if (savedState) {
+                    newEnv = Environment.fromState(savedState.env);
+                    newAgents = savedState.agents.map(a => 
+                        a.type === 'coordinator' ? CoordinatorAgent.fromState(a, newEnv) : SearchAgent.fromState(a, newEnv)
+                    );
+                    newAgents.forEach(a => newEnv.registerAgent(a));
+                    setStep(savedState.step || 0);
+                    setHistory(savedState.history || []);
+                    setLogs(savedState.logs || []);
+                    setMetrics(savedState.metrics || { coverage: 0, targetsFound: 0, activeAgents: numAgents, step: 0 });
+                    setFailureRate(savedState.failureRate || 0.001);
+                    setNumAgents(savedState.numAgents || 3);
+                    setNumNodes(savedState.numNodes || 50);
+                } else {
+                    newEnv = new Environment(100, 100);
+                    const numTargets = loadedTargets ? 0 : Math.floor(numNodes * 0.1);
+                    newEnv.generateNetwork(numNodes, numTargets);
+                    
+                    newAgents = [];
+                    const nodeList = Object.keys(newEnv.nodes);
+                    
+                    if (numAgents > 2) {
+                        const coordStart = nodeList[Math.floor(Math.random() * nodeList.length)];
+                        newAgents.push(new CoordinatorAgent('coordinator_1', newEnv, coordStart));
+                    }
+                    
+                    for (let i = 0; i < numAgents; i++) {
+                        const startNode = nodeList[Math.floor(Math.random() * nodeList.length)];
+                        newAgents.push(new SearchAgent(`explorer_${i + 1}`, newEnv, startNode, 'explorer', 30, failureRate));
+                    }
+                    
+                    const coord = newAgents.find(a => a.type === 'coordinator');
+                    if (coord) coord.assignSectors(newAgents.filter(a => a.type === 'explorer').map(a => a.id));
+                    
+                    setStep(0); setLogs([]); setHistory([]);
+                    setMetrics({ coverage: 0, targetsFound: 0, activeAgents: numAgents, step: 0 });
+                }
+                
+                setEnv(newEnv);
+                setAgents(newAgents);
+                if (!savedState) addLog('system', 'Simulation initialized');
+            }, [numAgents, numNodes, failureRate, loadedTargets]);
+            
+            const addLog = useCallback((type, message) => {
+                setLogs(prev => [...prev, { type, message, time: new Date().toLocaleTimeString() }]);
+            }, []);
+            
+            const runStep = useCallback(() => {
+                if (!env || agents.length === 0) return;
+                const newAgents = [...agents];
+                const agentStates = [];
+                let targetsFound = 0, allVisited = new Set(), activeCount = 0;
+                
+                newAgents.forEach(agent => {
+                    if (agent.status === AgentStatus.ACTIVE || agent.status === AgentStatus.IDLE) {
+                        const state = agent.step();
+                        agentStates.push(state);
+                        if (state.failureType) addLog('failure', `${agent.id} failed: ${state.failureType}`);
+                        if (state.action === 'move') {
+                            const node = env.nodes[state.currentNode];
+                            if (node && node.data.type === 'target') addLog('target', `${agent.id} found target at ${state.currentNode} (P${node.priority})`);
+                        }
+                    }
+                    targetsFound += agent.knownTargets.length;
+                    allVisited = new Set([...allVisited, ...agent.visitedNodes]);
+                    if (agent.status === AgentStatus.ACTIVE) activeCount++;
+                });
+                
+                const coverage = allVisited.size / Object.keys(env.nodes).length;
+                const newStep = step + 1;
+                const newMetrics = {
+                    coverage, targetsFound: new Set(newAgents.flatMap(a => a.knownTargets.map(t => t.nodeId))).size,
+                    activeAgents: activeCount, step: newStep
+                };
+                
+                setAgents(newAgents); setStep(newStep); setMetrics(newMetrics);
+                setHistory(prev => [...prev, newMetrics]);
+                
+                if (coverage >= 0.95 || activeCount === 0) {
+                    setIsRunning(false);
+                    addLog('system', `Simulation complete! Coverage: ${(coverage * 100).toFixed(1)}%`);
+                }
+            }, [env, agents, step, addLog]);
+            
+            useEffect(() => { initSimulation(); }, []);
+            
+            useEffect(() => {
+                if (isRunning) intervalRef.current = setInterval(runStep, 1000 / speed);
+                else clearInterval(intervalRef.current);
+                return () => clearInterval(intervalRef.current);
+            }, [isRunning, speed, runStep]);
+            
+            const handlePlayPause = () => setIsRunning(!isRunning);
+            const handleReset = () => { setIsRunning(false); initSimulation(); };
+            const handleStep = () => { if (!isRunning) runStep(); };
+            
+            const handleLoadTargets = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                try {
+                    const text = await readFile(file);
+                    if (env) {
+                        env.loadTargetsFromCSV(text);
+                        setLoadedTargets(true);
+                        addLog('system', `Loaded targets from ${file.name}`);
+                        setAgents([...agents]);
+                    }
+                } catch (err) {
+                    addLog('error', `Failed to load CSV: ${err.message}`);
+                }
+            };
+            
+            const handleExportResults = () => {
+                if (history.length === 0) return;
+                const csv = ['step,coverage,targets_found,active_agents', ...history.map(h => 
+                    `${h.step},${h.coverage.toFixed(4)},${h.targetsFound},${h.activeAgents}`
+                )].join('\\n');
+                downloadFile(csv, `simulation_results_${Date.now()}.csv`, 'text/csv');
+                addLog('system', 'Exported results CSV');
+            };
+            
+            const handleExportTopology = () => {
+                if (!env) return;
+                const topology = {
+                    timestamp: new Date().toISOString(),
+                    step: step,
+                    nodes: Object.values(env.nodes).map(n => ({
+                        id: n.id, x: n.x, y: n.y, priority: n.priority,
+                        type: n.data.type, visited: n.visitedBy.size > 0,
+                        visitedBy: Array.from(n.visitedBy)
+                    })),
+                    edges: Object.entries(env.connections).flatMap(([source, targets]) => 
+                        targets.filter(t => source < t).map(target => ({ source, target }))
+                    ),
+                    agents: agents.map(a => ({
+                        id: a.id, type: a.type, status: a.status,
+                        currentNode: a.currentNode, commRange: a.commRange,
+                        visitedCount: a.visitedNodes.size,
+                        targetsFound: a.knownTargets.length
+                    }))
+                };
+                downloadFile(JSON.stringify(topology, null, 2), `topology_step${step}_${Date.now()}.json`, 'application/json');
+                addLog('system', 'Exported topology JSON');
+            };
+            
+            const handleSaveState = () => {
+                const state = {
+                    version: '1.0', timestamp: new Date().toISOString(),
+                    env: env.getState(),
+                    agents: agents.map(a => a.getState()),
+                    step, history, logs, metrics,
+                    failureRate, numAgents, numNodes
+                };
+                downloadFile(JSON.stringify(state, null, 2), `simulation_state_${Date.now()}.json`, 'application/json');
+                addLog('system', 'Saved simulation state');
+            };
+            
+            const handleLoadState = async (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                try {
+                    const text = await readFile(file);
+                    const state = JSON.parse(text);
+                    setIsRunning(false);
+                    initSimulation(state);
+                    addLog('system', `Loaded state from ${file.name}`);
+                } catch (err) {
+                    addLog('error', `Failed to load state: ${err.message}`);
+                }
+            };
+            
+            return (
+                <div className="min-h-screen p-6">
+                    <header className="mb-6">
+                        <h1 className="text-3xl font-bold bg-gradient-to-r from-blue-400 to-purple-500 bg-clip-text text-transparent">
+                            Multi-Agent Network Search
+                        </h1>
+                        <p className="text-slate-400 mt-1">
+                            Professional Dashboard with Data Import/Export & State Management
+                        </p>
+                    </header>
+                    
+                    <div className="grid grid-cols-12 gap-6">
+                        <div className="col-span-7 space-y-4">
+                            <NetworkVisualization env={env} agents={agents} step={step} />
+                            <AgentList agents={agents} />    
+                        </div>
+                        <div className="col-span-5 space-y-4">
+                            <ControlPanel
+                                isRunning={isRunning} onPlayPause={handlePlayPause}
+                                onReset={handleReset} onStep={handleStep}
+                                failureRate={failureRate} onFailureRateChange={setFailureRate}
+                                speed={speed} onSpeedChange={setSpeed}
+                                numAgents={numAgents} onNumAgentsChange={setNumAgents}
+                                numNodes={numNodes} onNumNodesChange={setNumNodes}
+                                onLoadTargets={handleLoadTargets}
+                                onExportResults={handleExportResults}
+                                onExportTopology={handleExportTopology}
+                                onSaveState={handleSaveState}
+                                onLoadState={handleLoadState}
+                                canExport={env !== null}
+                            />
+                            <MetricsPanel metrics={metrics} history={history} />
+                            <LogPanel logs={logs} />
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+        
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>'''
+
