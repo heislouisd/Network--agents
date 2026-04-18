@@ -1028,7 +1028,7 @@
                 if (history.length === 0) return;
                 const csv = ['step,coverage,targets_found,active_agents', ...history.map(h => 
                     `${h.step},${h.coverage.toFixed(4)},${h.targetsFound},${h.activeAgents}`
-                )].join('\\n');
+                )].join('\n');
                 downloadFile(csv, `simulation_results_${Date.now()}.csv`, 'text/csv');
                 addLog('system', 'Exported results CSV');
             };
